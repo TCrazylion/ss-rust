@@ -196,7 +196,9 @@ pub fn init(
         while let Some(cmd) = ui_rx.recv().await {
             cx.update(|cx| match cmd {
                 UiCommand::OpenConfigWindow => {
-                    open_from_tray(cx, WindowKind::Config, open_config_window);
+                    open_from_tray(cx, WindowKind::Config, |cx| {
+                        open_config_window(cx, true, None)
+                    });
                 }
                 UiCommand::OpenLogWindow => {
                     open_from_tray(cx, WindowKind::Log, open_log_window);
@@ -232,7 +234,7 @@ pub fn init(
     // 首次运行、或当前服务器尚未配置时自动打开配置窗口：
     // 没有服务器程序无从工作，那正是要去的地方（对应 MenuViewController 构造函数的 firstRun）
     if setup_needed {
-        open_config_window(cx);
+        open_config_window(cx, false, None);
     }
     if let Some(error) = startup_error {
         show_error(cx, i18n::error_message(&error));
@@ -314,12 +316,19 @@ async fn handle_event(event: Event, cx: &mut AsyncApp) -> bool {
 // 窗口管理（单例：已打开则前置）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn open_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
+// 配置窗口被托盘「打开」（要前置）和程序流程（不前置，可能带就绪回调）两种路径共用
+pub(crate) fn open_config_window(
+    cx: &mut App,
+    foreground_new: bool,
+    on_opened: Option<Box<dyn FnOnce(AnyWindowHandle, &mut App)>>,
+) -> Option<AnyWindowHandle> {
     open_window(
         cx,
         WindowKind::Config,
         config_window_options(),
         |app, model, window, cx| cx.new(|cx| ConfigWindow::new(app, model, window, cx)),
+        foreground_new,
+        on_opened,
     )
 }
 
@@ -331,6 +340,8 @@ pub(crate) fn open_forward_proxy_window(cx: &mut App) -> Option<AnyWindowHandle>
         |app, model, window, cx| {
             cx.new(|cx| ForwardProxyWindow::new(app, model, window, cx))
         },
+        true,
+        None,
     )
 }
 
@@ -340,6 +351,8 @@ pub(crate) fn open_hotkey_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Hotkey,
         hotkey_window_options(),
         |app, _, window, cx| cx.new(|cx| HotkeyWindow::new(app, window, cx)),
+        true,
+        None,
     )
 }
 
@@ -349,6 +362,8 @@ pub(crate) fn open_share_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Share,
         share_window_options(),
         |app, model, window, cx| cx.new(|cx| ShareWindow::new(app, model, window, cx)),
+        true,
+        None,
     )
 }
 
@@ -358,22 +373,27 @@ pub(crate) fn open_update_window(cx: &mut App, release: Release) -> Option<AnyWi
         let _ = old_handle.update(cx, |_, window, _| window.remove_window());
     }
     let app = model.read(cx).app.clone();
-    match gpui_kit::open_window(update_window_options(), cx, |window, cx| {
+    // gpui-kit 1.0：open_window 异步返回 Task，窗口就绪后再登记句柄与视图；
+    // 程序流程开窗不前置
+    let task = gpui_kit::open_window(update_window_options(), cx, |window, cx| {
         cx.new(|cx| UpdateWindow::new(app, release, window, cx))
-    }) {
-        Ok((handle, view)) => {
-            model.update(cx, |model, cx| {
-                model.set_handle(WindowKind::Update, Some(handle));
-                model.update_view = Some(view);
-                cx.notify();
-            });
-            Some(handle)
-        }
-        Err(e) => {
-            tracing::error!("failed to open update window: {e}");
-            None
-        }
-    }
+    });
+    cx.spawn(async move |cx| {
+        let (handle, view) = match task.await {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::error!("failed to open update window: {e}");
+                return;
+            }
+        };
+        model.update(cx, |model, cx| {
+            model.set_handle(WindowKind::Update, Some(handle));
+            model.update_view = Some(view);
+            cx.notify();
+        });
+    })
+    .detach();
+    None
 }
 
 pub(crate) fn open_online_config_window(cx: &mut App) -> Option<AnyWindowHandle> {
@@ -384,6 +404,8 @@ pub(crate) fn open_online_config_window(cx: &mut App) -> Option<AnyWindowHandle>
         |app, model, window, cx| {
             cx.new(|cx| OnlineConfigWindow::new(app, model, window, cx))
         },
+        true,
+        None,
     )
 }
 
@@ -401,6 +423,8 @@ fn open_log_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::Log,
         log_window_options(&prefs, &displays),
         |app, _, window, cx| cx.new(|cx| LogWindow::new(app, window, cx)),
+        true,
+        None,
     )
 }
 
@@ -410,14 +434,21 @@ pub(crate) fn open_about_window(cx: &mut App) -> Option<AnyWindowHandle> {
         WindowKind::About,
         about_window_options(),
         |_, _, window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
+        true,
+        None,
     )
 }
 
+// gpui-kit 1.0 起 open_window 异步返回 Task（drop 会取消开窗）：窗口真正建好后
+// 再登记句柄、挂关窗回调并执行就绪回调，所以这些工作挪进 spawn 的 async 块。
+// 已开窗口的句柄在同步段就能拿到并前置；新开的窗口要等 Task 就绪。
 fn open_window<V: Render>(
     cx: &mut App,
     kind: WindowKind,
     options: WindowOptions,
-    build: impl FnOnce(AppHandle, Entity<AppModel>, &mut Window, &mut App) -> Entity<V>,
+    build: impl FnOnce(AppHandle, Entity<AppModel>, &mut Window, &mut App) -> Entity<V> + 'static,
+    foreground_new: bool,
+    on_opened: Option<Box<dyn FnOnce(AnyWindowHandle, &mut App)>>,
 ) -> Option<AnyWindowHandle> {
     let model = model();
     if let Some(handle) = model.read(cx).handle(kind) {
@@ -432,34 +463,48 @@ fn open_window<V: Render>(
     let app = model.read(cx).app.clone();
     // 日志窗口关窗前要经关窗回调保存几何：clone 一份句柄给它（回调要求 'static）
     let close_app = app.clone();
-    match gpui_kit::open_window(options, cx, |window, cx| build(app, model.clone(), window, cx)) {
-        Ok((handle, _)) => {
-            // 拦截系统关窗请求：回调恒为「标记移除并返回 false」，让平台窗口对象
-            // 在原生窗口销毁前由 gpui 的移除路径（下一帧）释放，不放行默认销毁。
-            // 唯一注册点：八个窗口的关窗行为必须一致，退出路径不走这里。
-            let _ = handle.update(cx, |_, window, cx| {
-                // move：回调要求 'static，close_app 必须按值捕获
-                window.on_window_should_close(cx, move |window, _cx| {
-                    // 日志窗口关闭前保存当前几何与最大化状态（对应 C#
-                    // LogForm_FormClosing），必须在 remove_window() 之前；其他窗口不受影响
-                    if kind == WindowKind::Log {
-                        save_log_window_geometry(&close_app, window);
-                    }
-                    window.remove_window();
-                    false
-                })
-            });
-            model.update(cx, |model, cx| {
-                model.set_handle(kind, Some(handle));
-                cx.notify();
-            });
-            Some(handle)
+    // builder 与 async 块各持一份句柄
+    let task = gpui_kit::open_window(options, cx, {
+        let model = model.clone();
+        move |window, cx| build(app, model, window, cx)
+    });
+    cx.spawn(async move |cx| {
+        let (handle, _view) = match task.await {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::error!("failed to open window: {e}");
+                return;
+            }
+        };
+        // 拦截系统关窗请求：回调恒为「标记移除并返回 false」，让平台窗口对象
+        // 在原生窗口销毁前由 gpui 的移除路径（下一帧）释放，不放行默认销毁。
+        // 唯一注册点：八个窗口的关窗行为必须一致，退出路径不走这里。
+        let _ = handle.update(cx, |_, window, cx| {
+            // move：回调要求 'static，close_app 必须按值捕获
+            window.on_window_should_close(cx, move |window, _cx| {
+                // 日志窗口关闭前保存当前几何与最大化状态（对应 C#
+                // LogForm_FormClosing），必须在 remove_window() 之前；其他窗口不受影响
+                if kind == WindowKind::Log {
+                    save_log_window_geometry(&close_app, window);
+                }
+                window.remove_window();
+                false
+            })
+        });
+        // 只有托盘/热键的「打开」命令开新窗口要前置；程序自己的流程不切（见 open_from_tray）
+        if foreground_new {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
-        Err(e) => {
-            tracing::error!("failed to open window: {e}");
-            None
+        model.update(cx, |model, cx| {
+            model.set_handle(kind, Some(handle));
+            cx.notify();
+        });
+        if let Some(on_opened) = on_opened {
+            cx.update(|cx| on_opened(handle, cx));
         }
-    }
+    })
+    .detach();
+    None
 }
 
 /// 托盘 / 热键发来的「打开 xx」命令：新开的窗口要前置（Windows 不保证新显示的
@@ -545,12 +590,27 @@ fn show_error(cx: &mut App, message: impl Into<SharedString>) {
         .read(cx)
         .handle(WindowKind::Config)
         .or_else(|| model.read(cx).handle(WindowKind::Log));
-    let handle = existing.or_else(|| open_config_window(cx));
-    if let Some(handle) = handle {
-        let message = message.into();
-        let _ = handle.update(cx, |_, window, cx| {
-            show_dialog(window, cx, t!("dialog.error_title"), message)
-        });
+    let message = message.into();
+    let title = t!("dialog.error_title");
+    match existing {
+        // 已开的窗口同步弹；配置窗口未开时先开（异步就绪），就绪回调里再弹。
+        // 日志窗口只在已开时借用，不会为了弹一个错误而无故出现。
+        Some(handle) => {
+            let _ = handle.update(cx, |_, window, cx| {
+                show_dialog(window, cx, title, message)
+            });
+        }
+        None => {
+            open_config_window(
+                cx,
+                false,
+                Some(Box::new(move |handle, cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        show_dialog(window, cx, title, message)
+                    });
+                })),
+            );
+        }
     }
 }
 
@@ -599,11 +659,15 @@ fn handle_update_checked(
         }
         Ok(UpdateCheck::UpToDate) => {
             if !quiet {
-                if let Some(handle) = open_config_window(cx) {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        show_dialog(window, cx, t!("update.title"), t!("update.up_to_date"));
-                    });
-                }
+                open_config_window(
+                    cx,
+                    false,
+                    Some(Box::new(|handle, cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            show_dialog(window, cx, t!("update.title"), t!("update.up_to_date"));
+                        });
+                    })),
+                );
             }
         }
         Err(err) => {
@@ -656,26 +720,29 @@ fn notify_online_config_window(cx: &mut App, note: Notification) {
 
 /// 导入完成后打开配置窗口并反馈结果（对应 ImportURLItem_Click）。
 fn import_result(cx: &mut App, count: usize, legacy: usize) {
-    let handle = open_config_window(cx);
-    let Some(handle) = handle else {
-        return;
-    };
-    let _ = handle.update(cx, |_, window, cx| {
-        if count == 0 {
-            show_dialog(
-                window,
-                cx,
-                t!("dialog.import_title"),
-                t!("dialog.import_failed"),
-            );
-            return;
-        }
-        let mut text = t!("dialog.imported", count = count).to_string();
-        if legacy > 0 {
-            text.push_str(&t!("dialog.imported_legacy_suffix", count = legacy));
-        }
-        window.push_notification(Notification::info(text), cx);
-    });
+    // 窗口已开则就绪回调立即执行，未开则开好后再执行（gpui-kit 1.0 起开窗异步）
+    open_config_window(
+        cx,
+        false,
+        Some(Box::new(move |handle, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                if count == 0 {
+                    show_dialog(
+                        window,
+                        cx,
+                        t!("dialog.import_title"),
+                        t!("dialog.import_failed"),
+                    );
+                    return;
+                }
+                let mut text = t!("dialog.imported", count = count).to_string();
+                if legacy > 0 {
+                    text.push_str(&t!("dialog.imported_legacy_suffix", count = legacy));
+                }
+                window.push_notification(Notification::info(text), cx);
+            });
+        })),
+    );
 }
 
 fn import_from_clipboard(cx: &mut App) {
@@ -684,16 +751,20 @@ fn import_from_clipboard(cx: &mut App) {
         .and_then(|item| item.text())
         .filter(|text| !text.trim().is_empty());
     let Some(text) = text else {
-        if let Some(handle) = open_config_window(cx) {
-            let _ = handle.update(cx, |_, window, cx| {
-                show_dialog(
-                    window,
-                    cx,
-                    t!("dialog.import_title"),
-                    t!("dialog.clipboard_empty"),
-                )
-            });
-        }
+        open_config_window(
+            cx,
+            false,
+            Some(Box::new(|handle, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    show_dialog(
+                        window,
+                        cx,
+                        t!("dialog.import_title"),
+                        t!("dialog.clipboard_empty"),
+                    )
+                });
+            })),
+        );
         return;
     };
     import_text(cx, text, false);
@@ -709,11 +780,15 @@ fn import_text(cx: &mut App, text: String, confirm: bool) {
         app.send(Command::ImportServersFromText(text));
         return;
     }
-    if let Some(handle) = open_config_window(cx) {
-        let _ = handle.update(cx, |_, window, cx| {
-            show_import_confirm_dialog(window, cx, app, text);
-        });
-    }
+    open_config_window(
+        cx,
+        false,
+        Some(Box::new(move |handle, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                show_import_confirm_dialog(window, cx, app, text);
+            });
+        })),
+    );
 }
 
 /// 在后台线程抓取全屏二维码，识别后回到主线程打开配置窗口并分发结果。
@@ -725,11 +800,15 @@ fn scan_qrcode_from_screen(cx: &mut App) {
             .spawn(async { crate::screen_capture::scan_all_monitors_for_qr() })
             .await;
         cx.update(|cx| {
-            if let Some(handle) = open_config_window(cx) {
-                let _ = handle.update(cx, |_, window, cx| {
-                    handle_scanned_qr_result_in_window(window, cx, app.clone(), result);
-                });
-            }
+            open_config_window(
+                cx,
+                false,
+                Some(Box::new(move |handle, cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        handle_scanned_qr_result_in_window(window, cx, app, result);
+                    });
+                })),
+            );
         });
     })
     .detach();
@@ -875,15 +954,24 @@ pub const PAC_URL_INPUT_ID: &str = "pac-url-input";
 /// 地址不合法时对话框保持打开并提示；保存后若 `enable_after` 则切换到在线 PAC。
 fn edit_online_pac_url(cx: &mut App, enable_after: bool) {
     let model = model();
+    let app = model.read(cx).app.clone();
     let existing = model
         .read(cx)
         .handle(WindowKind::Config)
         .or_else(|| model.read(cx).handle(WindowKind::Log));
-    let Some(handle) = existing.or_else(|| open_config_window(cx)) else {
-        return;
-    };
-    let app = model.read(cx).app.clone();
-    edit_online_pac_url_in(handle, cx, &app, enable_after);
+    match existing {
+        // 已开的窗口同步进入；配置窗口未开时先开（异步就绪），就绪回调里再进入
+        Some(handle) => edit_online_pac_url_in(handle, cx, &app, enable_after),
+        None => {
+            open_config_window(
+                cx,
+                false,
+                Some(Box::new(move |handle, cx| {
+                    edit_online_pac_url_in(handle, cx, &app, enable_after);
+                })),
+            );
+        }
+    }
 }
 
 /// [`edit_online_pac_url`] 的主体，窗口与控制器由调用方给出（无头测试直接调它）。

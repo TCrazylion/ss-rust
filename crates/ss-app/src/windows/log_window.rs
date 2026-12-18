@@ -906,21 +906,22 @@ mod tests {
     /// 流量刷新只重绘自己：只喂流量采样时正文 render 计数不变、图表增加；
     /// 写入新日志并推进后正文计数增加（渲染计数字段只在测试编译里存在）。
     #[gpui_kit::test]
-    fn traffic_tick_does_not_rerender_log_body(cx: &mut TestAppContext) {
+    async fn traffic_tick_does_not_rerender_log_body(cx: &mut TestAppContext) {
         let _serial = crate::ui_tests::serial();
         let dir = tempfile::tempdir().unwrap();
         let (_runtime, app) = start_controller(dir.path());
         cx.update(gpui_kit::init);
 
-        let (handle, view) = cx.update(|cx| {
+        // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await
+        let task = cx.update(|cx| {
             let app = app.clone();
             gpui_kit::open_window(
                 crate::bridge::log_window_options(&ss_core::config::LogViewerConfig::default(), &[]),
                 cx,
-                |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+                move |window, cx| cx.new(|cx| LogWindow::new(app, window, cx)),
             )
-            .expect("open log window")
         });
+        let (handle, view) = task.await.expect("open log window");
 
         // 渲染到稳定：首帧整帧渲染 + 跑完挂起的滚动任务
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))

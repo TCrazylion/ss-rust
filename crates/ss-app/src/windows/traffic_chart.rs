@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn traffic_chart_renders_container_and_nice_ticks(cx: &mut TestAppContext) {
+    async fn traffic_chart_renders_container_and_nice_ticks(cx: &mut TestAppContext) {
         let _serial = crate::ui_tests::serial();
         cx.update(gpui_kit::init);
         let view = TrafficView {
@@ -551,16 +551,19 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let (handle, _) = cx.update(|cx| {
-            gpui_kit::open_window(options, cx, |_, cx| {
+        // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await；
+        // builder 要求 'static，view 给窗口一份独立 clone（外层还要用来断言）
+        let view_for_window = view;
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, move |_, cx| {
                 cx.new(|cx| {
                     ChartHost {
-                        chart: cx.new(|_| TrafficChart::with_parts(Arc::default(), view)),
+                        chart: cx.new(|_| TrafficChart::with_parts(Arc::default(), view_for_window)),
                     }
                 })
             })
-            .expect("open chart test window")
         });
+        let (handle, _) = task.await.expect("open chart test window");
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);

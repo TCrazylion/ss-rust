@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 ss-core = { path = "../ss-core" }
 
-gpui-kit = "0.11"
+gpui-kit = "1.0"
 tray-icon = "0.27"
 image = "0.25"
 raw-window-handle = "0.6"
@@ -51,7 +51,7 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 # 无头 UI 测试：在不可见的测试窗口里渲染真实组件
-gpui-kit = { version = "0.11", features = ["test-support"] }
+gpui-kit = { version = "1.0", features = ["test-support"] }
 tempfile = "3"
 # 文案表自检：按与 i18n! 相同的方式加载 locales/，比较各语言的键集合
 rust-i18n-support = { version = "4", features = ["codegen"] }

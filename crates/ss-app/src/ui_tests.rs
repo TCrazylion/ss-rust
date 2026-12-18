@@ -114,29 +114,30 @@ fn test_server(host: &str, port: u16, timeout: u32) -> Server {
     }
 }
 
-fn open_config_window(
+async fn open_config_window(
     cx: &mut TestAppContext,
     app: &AppHandle,
 ) -> (AnyWindowHandle, Entity<ConfigWindow>) {
     let app = app.clone();
-    cx.update(|cx| {
+    // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await（Task 被 drop 会取消开窗）
+    let task = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
         gpui_kit::open_window(
             crate::bridge::config_window_options(),
             cx,
-            |window, cx| cx.new(|cx| ConfigWindow::new(app.clone(), model, window, cx)),
+            move |window, cx| cx.new(|cx| ConfigWindow::new(app.clone(), model, window, cx)),
         )
-        .expect("open config window")
-    })
+    });
+    task.await.expect("open config window")
 }
 
 #[gpui_kit::test]
-fn config_window_applies_edits_through_the_controller(cx: &mut TestAppContext) {
+async fn config_window_applies_edits_through_the_controller(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_config_window(cx, &app);
+    let (handle, view) = open_config_window(cx, &app).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -191,12 +192,12 @@ fn config_window_applies_edits_through_the_controller(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext) {
+async fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     // 地址留空直接点"确定"：表单无效，不应提交
     cx.update_window(handle, |_, window, cx| {
@@ -231,7 +232,7 @@ fn config_window_blocks_an_invalid_server_with_a_dialog(cx: &mut TestAppContext)
 
 /// 策略模式（index == -1 + strategy）打开配置窗口：正常渲染、不报错、不 panic。
 #[gpui_kit::test]
-fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
+async fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
     use ss_core::config::Server;
     use ss_core::strategy::STRATEGY_BALANCING_ID;
 
@@ -260,7 +261,7 @@ fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
     let (app, _startup_error) =
         runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -283,7 +284,7 @@ fn config_window_renders_in_strategy_mode(cx: &mut TestAppContext) {
 /// 越界值不在当前选中行也拦得住：切换选中行会把表单写回工作副本，
 /// 之后点"确定"必须弹错误提示且不发 SaveConfig。
 #[gpui_kit::test]
-fn config_window_rejects_out_of_range_values_on_any_row(cx: &mut TestAppContext) {
+async fn config_window_rejects_out_of_range_values_on_any_row(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let cfg = GuiConfig {
@@ -296,7 +297,7 @@ fn config_window_rejects_out_of_range_values_on_any_row(cx: &mut TestAppContext)
     };
     let (_runtime, app) = start_controller_with(dir.path(), cfg);
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     // 行 0 在表单里：超时框在折叠线以下点不到，点"备注"后用 Tab 把焦点移过去再改值
     cx.update_window(handle, |_, window, cx| {
@@ -334,7 +335,7 @@ fn config_window_rejects_out_of_range_values_on_any_row(cx: &mut TestAppContext)
 /// 高可用策略下保存：策略与 index(-1) 原样保留，其他开关（便携模式）照常生效并落盘。
 /// 不碰"允许其他设备连入"：那会让本地服务绑定通配地址并触发防火墙弹窗。
 #[gpui_kit::test]
-fn config_window_save_keeps_strategy_and_selection_in_strategy_mode(cx: &mut TestAppContext) {
+async fn config_window_save_keeps_strategy_and_selection_in_strategy_mode(cx: &mut TestAppContext) {
     use ss_core::strategy::STRATEGY_HA_ID;
 
     let _serial = serial();
@@ -355,7 +356,7 @@ fn config_window_save_keeps_strategy_and_selection_in_strategy_mode(cx: &mut Tes
     };
     let (_runtime, app) = start_controller_with(dir.path(), cfg);
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -390,7 +391,7 @@ fn config_window_save_keeps_strategy_and_selection_in_strategy_mode(cx: &mut Tes
 
 /// 单服模式照旧：保存后 index 记为当前选中行，strategy 保持为空。
 #[gpui_kit::test]
-fn config_window_save_records_selection_in_single_server_mode(cx: &mut TestAppContext) {
+async fn config_window_save_records_selection_in_single_server_mode(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let cfg = GuiConfig {
@@ -403,7 +404,7 @@ fn config_window_save_records_selection_in_single_server_mode(cx: &mut TestAppCo
     };
     let (_runtime, app) = start_controller_with(dir.path(), cfg);
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     // 切到行 1 再点"确定"
     cx.update_window(handle, |_, window, cx| window.click(("server-row", 1usize), cx))
@@ -423,22 +424,22 @@ fn config_window_save_records_selection_in_single_server_mode(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) {
+async fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
     let marker = "hello from the headless log test";
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, _view) = task.await.expect("open log window");
 
     tracing::info!("{marker}");
     // 窗口用 GPUI 定时器轮询日志缓冲：推进时钟并跑完待执行的任务
@@ -478,7 +479,7 @@ fn log_window_shows_new_lines_and_persists_preferences(cx: &mut TestAppContext) 
 /// 不发任何新日志行，标题也要刷新（刷新由定时器驱动，不由日志驱动）。
 /// 采样入参是 `(tx, rx)`：inbound 取 rx、outbound 取 tx。
 #[gpui_kit::test]
-fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestAppContext) {
+async fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestAppContext) {
     use ss_core::traffic::format_bytes;
 
     let _serial = serial();
@@ -486,15 +487,15 @@ fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestApp
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, _view) = task.await.expect("open log window");
 
     app.traffic.sample(Some((329_898_119, 1_572_864)));
     // 窗口用 GPUI 定时器轮询流量快照：推进时钟并跑完待执行的任务
@@ -522,21 +523,21 @@ fn log_window_title_shows_totals_and_refreshes_without_new_logs(cx: &mut TestApp
 /// 图表在日志正文下方：默认窗口下正文与图表均可见且有高度，正文底边等于图表顶边，
 /// 且图表默认占约六成（高于正文）。
 #[gpui_kit::test]
-fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
+async fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, _view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -556,7 +557,7 @@ fn log_window_chart_sits_below_the_log_body(cx: &mut TestAppContext) {
 /// 最小窗口（600×360，`log_window_options` 的最小尺寸）下布局仍成立：
 /// 正文高度不小于 100px、图表高度不小于 120px，四个工具栏控件都可见。
 #[gpui_kit::test]
-fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
+async fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
@@ -567,13 +568,13 @@ fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
         gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
         gpui_kit::size(gpui_kit::px(600.), gpui_kit::px(360.)),
     )));
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
-        gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| LogWindow::new(app.clone(), window, cx))
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| LogWindow::new(app, window, cx))
         })
-        .expect("open log window")
     });
+    let (handle, _view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -593,21 +594,21 @@ fn log_window_layout_holds_at_the_minimum_size(cx: &mut TestAppContext) {
 
 /// 分隔条可拖：往上拖到头后日志正文停在下限 100px、图表相应变高，两边仍可见。
 #[gpui_kit::test]
-fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
+async fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, _view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -640,21 +641,21 @@ fn log_window_splitter_can_be_dragged(cx: &mut TestAppContext) {
 /// 不换行模式自动跟随：(1) 停在底部时新日志自动滚到底；(2) 向上滚到历史日志后新日志不拽回底部；
 /// (3) 滚回底部后新日志恢复跟随。
 #[gpui_kit::test]
-fn log_window_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
+async fn log_window_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     // 先清空启动残留行并完成初始帧布局
     cx.update_window(handle, |_, window, cx| {
@@ -736,21 +737,21 @@ fn log_window_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContex
 
 /// 不换行模式下日志正文存在可见的垂直滚动条，且与日志正文区域对齐并可交互。
 #[gpui_kit::test]
-fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
+async fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -806,21 +807,21 @@ fn log_window_non_wrap_mode_shows_scrollbar(cx: &mut TestAppContext) {
 /// 横向滚动条出现（横向 max_offset > 0，内容不溢出时 gpui 按此规则跳过轨道渲染）；
 /// 清空日志后内容层回到可视宽以内、横向滚动条随之消失。
 #[gpui_kit::test]
-fn log_window_long_line_widens_body_and_shows_h_scrollbar(cx: &mut TestAppContext) {
+async fn log_window_long_line_widens_body_and_shows_h_scrollbar(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     // 清掉启动残留行并完成初始帧布局
     cx.update_window(handle, |_, window, cx| {
@@ -884,21 +885,21 @@ fn log_window_long_line_widens_body_and_shows_h_scrollbar(cx: &mut TestAppContex
 /// 不换行模式横向滚动之二：横向滚轮只动横向句柄、纵向偏移不动；纵向滚轮只动纵向句柄、
 /// 横向偏移不动——两个句柄互不干扰。
 #[gpui_kit::test]
-fn log_window_h_and_v_scroll_are_independent(cx: &mut TestAppContext) {
+async fn log_window_h_and_v_scroll_are_independent(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -974,19 +975,20 @@ fn log_window_h_and_v_scroll_are_independent(cx: &mut TestAppContext) {
 
 /// 行级选中与复制的共用准备：开日志窗口、清启动残留、种入 3 行种子日志，
 /// 返回（窗口句柄、实体）。断言行号一律按种子消息在缓冲里的实际位置找，不依赖启动期残余。
-fn open_log_window_with_seed_lines(
+async fn open_log_window_with_seed_lines(
     cx: &mut TestAppContext,
     app: &AppHandle,
 ) -> (AnyWindowHandle, Entity<LogWindow>) {
-    let (handle, view) = cx.update(|cx| {
-        let app = app.clone();
+    let app = app.clone();
+    // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await
+    let task = cx.update(|cx| {
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
     // 清掉启动残留，并空跑一拍轮询让迟到的残留消化掉
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1020,12 +1022,12 @@ fn seed_line_index(cx: &mut TestAppContext, app: &AppHandle, marker: &str) -> us
 
 /// 点击一行 → 选区就是这一行。
 #[gpui_kit::test]
-fn log_body_click_selects_a_single_line(cx: &mut TestAppContext) {
+async fn log_body_click_selects_a_single_line(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let index = seed_line_index(cx, &app, "SEED_LINE_B");
     cx.update_window(handle, |_, window, cx| {
@@ -1041,12 +1043,12 @@ fn log_body_click_selects_a_single_line(cx: &mut TestAppContext) {
 
 /// Shift + 点击另一行 → 选区扩展到两行之间。
 #[gpui_kit::test]
-fn log_body_shift_click_extends_selection(cx: &mut TestAppContext) {
+async fn log_body_shift_click_extends_selection(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let first = seed_line_index(cx, &app, "SEED_LINE_A");
     let last = seed_line_index(cx, &app, "SEED_LINE_C");
@@ -1075,12 +1077,12 @@ fn log_body_shift_click_extends_selection(cx: &mut TestAppContext) {
 
 /// 从一行拖到另一行 → 选区是这两行之间的范围。
 #[gpui_kit::test]
-fn log_body_drag_selects_a_range(cx: &mut TestAppContext) {
+async fn log_body_drag_selects_a_range(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let first = seed_line_index(cx, &app, "SEED_LINE_A");
     let last = seed_line_index(cx, &app, "SEED_LINE_C");
@@ -1099,12 +1101,12 @@ fn log_body_drag_selects_a_range(cx: &mut TestAppContext) {
 
 /// 点选一行后按 Ctrl+C → 剪贴板里的文字等于该行的显示文字。
 #[gpui_kit::test]
-fn log_body_ctrl_c_copies_the_selected_line(cx: &mut TestAppContext) {
+async fn log_body_ctrl_c_copies_the_selected_line(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, _view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let index = seed_line_index(cx, &app, "SEED_LINE_B");
     let expected = cx.update(|_cx| {
@@ -1132,12 +1134,12 @@ fn log_body_ctrl_c_copies_the_selected_line(cx: &mut TestAppContext) {
 
 /// 按 Ctrl+A → 选区是全部行；再复制，剪贴板文字的行数等于总行数。
 #[gpui_kit::test]
-fn log_body_ctrl_a_selects_all_lines(cx: &mut TestAppContext) {
+async fn log_body_ctrl_a_selects_all_lines(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let total = cx.update(|_cx| app.log_buffer.lines_since(0).0.len());
     cx.update_window(handle, |_, window, cx| {
@@ -1171,12 +1173,12 @@ fn log_body_ctrl_a_selects_all_lines(cx: &mut TestAppContext) {
 
 /// 点选一行后右键正文、用方向键加回车选第一项（复制）→ 剪贴板等于该行文字。
 #[gpui_kit::test]
-fn log_body_context_menu_copies_the_selected_line(cx: &mut TestAppContext) {
+async fn log_body_context_menu_copies_the_selected_line(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, _view) = open_log_window_with_seed_lines(cx, &app).await;
 
     let index = seed_line_index(cx, &app, "SEED_LINE_B");
     let expected = cx.update(|_cx| {
@@ -1210,12 +1212,12 @@ fn log_body_context_menu_copies_the_selected_line(cx: &mut TestAppContext) {
 
 /// 没有选区时按 Ctrl+C → 剪贴板不被改写。
 #[gpui_kit::test]
-fn log_body_ctrl_c_without_selection_keeps_clipboard(cx: &mut TestAppContext) {
+async fn log_body_ctrl_c_without_selection_keeps_clipboard(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_log_window_with_seed_lines(cx, &app);
+    let (handle, view) = open_log_window_with_seed_lines(cx, &app).await;
 
     cx.update(|cx| {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("clipboard-seed".to_string()));
@@ -1253,21 +1255,21 @@ fn log_body_ctrl_c_without_selection_keeps_clipboard(cx: &mut TestAppContext) {
 /// 换行模式自动跟随：(1) 停在底部时新日志自动滚到底；(2) 向上滚动后新日志不拽回底部；
 /// (3) 滚回底部后新日志恢复跟随。
 #[gpui_kit::test]
-fn log_window_wrap_mode_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
+async fn log_window_wrap_mode_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1351,21 +1353,21 @@ fn log_window_wrap_mode_auto_follows_bottom_and_pauses_on_scroll_up(cx: &mut Tes
 /// (a) 停在底部拖矮日志面板后视图立刻仍在底部；(b) 接着写入新日志继续跟随；
 /// (c) 手动上滚后再拖分隔条，新日志不得把视图拽回底部。
 #[gpui_kit::test]
-fn log_window_resize_preserves_follow_state(cx: &mut TestAppContext) {
+async fn log_window_resize_preserves_follow_state(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
         )
-        .expect("open log window")
     });
+    let (handle, view) = task.await.expect("open log window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1470,7 +1472,7 @@ fn log_window_resize_preserves_follow_state(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
+async fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
     use crate::bridge::needs_setup_window;
     use ss_core::config::Server;
 
@@ -1509,12 +1511,14 @@ fn setup_window_opens_on_first_run_or_without_a_server(_: &mut TestAppContext) {
 /// 用户实际遇到的场景：首次运行（只有一台空服务器）打开的是配置窗口，而不是
 /// 带着错误对话框的日志窗口。
 #[gpui_kit::test]
-fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppContext) {
+async fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     // 默认配置即"空服务器"；启动错误为 None（控制器测试另有覆盖）
     let (_runtime, app) = start_controller(dir.path());
     cx.update(|cx| crate::bridge::init(cx, app.clone(), None, None));
+    // gpui-kit 1.0 起开窗异步返回 Task：空跑一拍等窗口建好、句柄登记完成
+    cx.run_until_parked();
 
     let log_window = cx.update(|cx| crate::bridge::model().read(cx).handle(WindowKind::Log));
     assert!(log_window.is_none(), "the log window must not open on its own");
@@ -1548,13 +1552,22 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
         "a window opened from the tray must be brought to the front"
     );
 
-    // 程序自己的流程开窗：不切到前台
-    let forward_proxy = cx
-        .update(|cx| crate::bridge::open_forward_proxy_window(cx))
-        .expect("open forward proxy window");
+    // 程序自己的流程开窗：不切到前台。gpui-kit 1.0 起新开窗口异步登记，
+    // 空跑一拍后从 model 取句柄。入口用 open_update_window（真实的程序流程
+    // 开窗点，且与托盘前置无关）
+    let release = ss_core::update::Release {
+        tag_name: "9.9.9".into(),
+        prerelease: false,
+        body: String::new(),
+        assets: Vec::new(),
+    };
+    cx.update(|cx| crate::bridge::open_update_window(cx, release));
     cx.run_until_parked();
+    let update_window = cx
+        .update(|cx| crate::bridge::model().read(cx).handle(WindowKind::Update))
+        .expect("open update window");
     let is_active = cx
-        .update_window(forward_proxy, |_, window, _| window.is_window_active())
+        .update_window(update_window, |_, window, _| window.is_window_active())
         .unwrap();
     assert!(
         !is_active,
@@ -1566,24 +1579,24 @@ fn first_run_opens_the_config_window_without_an_error_dialog(cx: &mut TestAppCon
 ///
 /// 语言是进程全局的，这个测试会来回切换，所以要先拿到 [`serial`]。
 #[gpui_kit::test]
-fn windows_render_in_every_language(cx: &mut TestAppContext) {
+async fn windows_render_in_every_language(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (config, _config_view) = open_config_window(cx, &app);
-    let (log, _log_view) = cx.update(|cx| {
+    let (config, _config_view) = open_config_window(cx, &app).await;
+    let task = cx.update(|cx| {
         let app = app.clone();
         gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| {
-                cx.new(|cx| LogWindow::new(app.clone(), window, cx))
+            move |window, cx| {
+                cx.new(|cx| LogWindow::new(app, window, cx))
             },
         )
-        .expect("open log window")
     });
-    let (online, _online_view) = open_online_config_window(cx, &app);
+    let (log, _log_view) = task.await.expect("open log window");
+    let (online, _online_view) = open_online_config_window(cx, &app).await;
 
     for locale in crate::i18n::LOCALES {
         rust_i18n::set_locale(locale);
@@ -1620,12 +1633,12 @@ fn windows_render_in_every_language(cx: &mut TestAppContext) {
 /// "编辑在线 PAC 网址"：地址不合法时对话框保持打开、什么也不保存；合法时经控制器保存，
 /// 并按需切换到在线 PAC（对应 C# 选"在线 PAC"而地址为空时先弹输入框）。
 #[gpui_kit::test]
-fn online_pac_url_prompt_validates_then_saves(cx: &mut TestAppContext) {
+async fn online_pac_url_prompt_validates_then_saves(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
     cx.update(|cx| crate::bridge::edit_online_pac_url_in(handle, cx, &app, true));
 
     // 不合法的地址：对话框还在，配置没动
@@ -1668,7 +1681,7 @@ fn online_pac_url_prompt_validates_then_saves(cx: &mut TestAppContext) {
 
 /// 托盘"本地 / 在线 PAC"开关经控制器保存；在线 PAC 只在开关打开且地址非空时生效。
 #[gpui_kit::test]
-fn switching_between_local_and_online_pac_is_persisted(cx: &mut TestAppContext) {
+async fn switching_between_local_and_online_pac_is_persisted(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
@@ -1756,35 +1769,36 @@ fn online_config_source_lines_describe_every_status() {
 }
 
 /// 打开真实的"在线配置"窗口（单例逻辑在桥接层，这里直接建窗口实体）。
-fn open_online_config_window(
+async fn open_online_config_window(
     cx: &mut TestAppContext,
     app: &AppHandle,
 ) -> (AnyWindowHandle, Entity<OnlineConfigWindow>) {
     let app = app.clone();
-    cx.update(|cx| {
+    // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await
+    let task = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
         gpui_kit::open_window(
             crate::bridge::online_config_window_options(),
             cx,
-            |window, cx| {
-                cx.new(|cx| OnlineConfigWindow::new(app.clone(), model, window, cx))
+            move |window, cx| {
+                cx.new(|cx| OnlineConfigWindow::new(app, model, window, cx))
             },
         )
-        .expect("open online config window")
-    })
+    });
+    task.await.expect("open online config window")
 }
 
 /// "在线配置"窗口：添加来源要过地址校验；加进来的来源立即更新（这里没有 ss 服务端，
 /// 更新会失败并把结果显示在列表里）；明文 http 地址有警告；移除要确认。
 #[gpui_kit::test]
-fn online_config_window_adds_updates_and_removes_sources(cx: &mut TestAppContext) {
+async fn online_config_window_adds_updates_and_removes_sources(cx: &mut TestAppContext) {
     use ss_core::controller::SourceStatus;
 
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, view) = open_online_config_window(cx, &app);
+    let (handle, view) = open_online_config_window(cx, &app).await;
 
     // 初始：空列表提示，与来源相关的按钮不可用
     cx.update_window(handle, |_, window, cx| {
@@ -1866,40 +1880,42 @@ fn online_config_window_adds_updates_and_removes_sources(cx: &mut TestAppContext
 }
 
 /// 打开真实的"正向代理设置"窗口。
-fn open_forward_proxy_window(
+async fn open_forward_proxy_window(
     cx: &mut TestAppContext,
     app: &AppHandle,
 ) -> (AnyWindowHandle, Entity<ForwardProxyWindow>) {
     let app = app.clone();
-    cx.update(|cx| {
+    // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await
+    let task = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
         gpui_kit::open_window(
             crate::bridge::forward_proxy_window_options(),
             cx,
-            |window, cx| {
-                cx.new(|cx| ForwardProxyWindow::new(app.clone(), model, window, cx))
+            move |window, cx| {
+                cx.new(|cx| ForwardProxyWindow::new(app, model, window, cx))
             },
         )
-        .expect("open forward proxy window")
-    })
+    });
+    task.await.expect("open forward proxy window")
 }
 
 /// "正向代理设置"窗口：三种模式切换、字段随之可用、校验门控"保存"、HTTP 的 UDP 提示，
 /// 保存后经控制器落盘（隐藏的 proxyTimeout 原值保留）。
 #[gpui_kit::test]
-fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
+async fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_forward_proxy_window(cx, &app);
+    let (handle, _view) = open_forward_proxy_window(cx, &app).await;
 
     // 初始（未启用）：不使用代理，保存可用，没有错误提示
     // （Input 的 disabled 状态不上报给测试框架，字段是否变灰留给目测）
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        // RadioGroup 给单选项分配的是下标 id：0 = 不使用代理，1 = SOCKS5，2 = HTTP
-        let radio = window.within("proxy-mode").find(0usize);
+        // Radio 的命名 id（gpui-kit 1.0 起下标 id 不再直接挂在 RadioGroup 作用域下）：
+        // mode-none = 不使用代理，mode-socks5 = SOCKS5，mode-http = HTTP
+        let radio = window.within("proxy-mode").find("mode-none");
         assert_eq!(radio.checked(), Some(true));
         assert_ne!(window.find("save").disabled(), Some(true));
         assert!(window.try_find("forward-error").is_none());
@@ -1908,13 +1924,15 @@ fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
     .unwrap();
 
     // 选 SOCKS5：地址为空 → 保存不可用并提示（说明校验已把字段当作启用）
-    cx.update_window(handle, |_, window, cx| window.within("proxy-mode").click(1usize, cx))
-        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.within("proxy-mode").click("mode-socks5", cx)
+    })
+    .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let socks5 = window.within("proxy-mode").find(1usize);
+        let socks5 = window.within("proxy-mode").find("mode-socks5");
         assert_eq!(socks5.checked(), Some(true));
-        let no_proxy = window.within("proxy-mode").find(0usize);
+        let no_proxy = window.within("proxy-mode").find("mode-none");
         assert_eq!(no_proxy.checked(), Some(false), "the previous mode is unchecked");
         assert_eq!(window.find("save").disabled(), Some(true));
         assert!(window.try_find("forward-error").is_some());
@@ -1950,7 +1968,7 @@ fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_ne!(window.find("save").disabled(), Some(true));
         // 切到 HTTP：出现 UDP 提示
-        window.within("proxy-mode").click(2usize, cx);
+        window.within("proxy-mode").click("mode-http", cx);
     })
     .unwrap();
     cx.update_window(handle, |_, window, cx| {
@@ -1985,7 +2003,7 @@ fn forward_proxy_window_validates_and_saves(cx: &mut TestAppContext) {
 
 /// 当前服务器带插件时，窗口提示正向代理对它不生效（C# 是静默跳过）。
 #[gpui_kit::test]
-fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppContext) {
+async fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppContext) {
     use ss_core::config::{ForwardProxyConfig, Server};
 
     let _serial = serial();
@@ -2018,11 +2036,11 @@ fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppConte
     let (app, _startup_error) =
         runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_forward_proxy_window(cx, &app);
+    let (handle, _view) = open_forward_proxy_window(cx, &app).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("plugin-hint").is_some());
-        let socks5 = window.within("proxy-mode").find(1usize);
+        let socks5 = window.within("proxy-mode").find("mode-socks5");
         assert_eq!(socks5.checked(), Some(true), "restored from the config");
         assert_eq!(window.find("forward-address").value(), Some("127.0.0.1"));
         assert_eq!(window.find("forward-port").value(), Some("1081"));
@@ -2032,12 +2050,12 @@ fn forward_proxy_window_warns_when_the_server_has_a_plugin(cx: &mut TestAppConte
 
 /// 外部 URL / IPC 导入确认对话框：中英文下均可正常渲染，未确认前不修改服务器列表。
 #[gpui_kit::test]
-fn import_url_confirm_dialog_renders_and_waits_for_confirmation(cx: &mut TestAppContext) {
+async fn import_url_confirm_dialog_renders_and_waits_for_confirmation(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     let initial_len = app.snapshot().configs.len();
     let url = "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#confirm-test";
@@ -2086,32 +2104,33 @@ fn stub_hotkey_report(cfg: &HotkeyConfig, fail_all_valid: bool) -> ApplyReport {
     })
 }
 
-fn open_hotkey_window(
+async fn open_hotkey_window(
     cx: &mut TestAppContext,
     app: &AppHandle,
     apply_fn: HotkeyApplyFn,
 ) -> (AnyWindowHandle, Entity<HotkeyWindow>) {
     let app = app.clone();
-    cx.update(|cx| {
+    // gpui-kit 1.0：open_window 返回 Task，须在 async 上下文 await
+    let task = cx.update(|cx| {
         gpui_kit::open_window(
             crate::bridge::hotkey_window_options(),
             cx,
-            |_, cx| cx.new(|cx| HotkeyWindow::new_with_registrar(app.clone(), apply_fn, cx)),
+            move |_, cx| cx.new(|cx| HotkeyWindow::new_with_registrar(app.clone(), apply_fn, cx)),
         )
-        .expect("open hotkey window")
-    })
+    });
+    task.await.expect("open hotkey window")
 }
 
 /// U1 + U3：录制热键、忽略 Win 键、Backspace 清空、重新录制并保存落盘。
 #[gpui_kit::test]
-fn hotkey_window_record_clear_and_save(cx: &mut TestAppContext) {
+async fn hotkey_window_record_clear_and_save(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
     let apply_fn: HotkeyApplyFn = Arc::new(|cfg| stub_hotkey_report(cfg, false));
-    let (handle, view) = open_hotkey_window(cx, &app, apply_fn);
+    let (handle, view) = open_hotkey_window(cx, &app, apply_fn).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -2150,7 +2169,7 @@ fn hotkey_window_record_clear_and_save(cx: &mut TestAppContext) {
 
 /// U2 + U4：重复/注册失败拦截保存，点过「全部注册」后点「取消」按原配置回滚。
 #[gpui_kit::test]
-fn hotkey_window_blocks_invalid_and_rolls_back_on_cancel(cx: &mut TestAppContext) {
+async fn hotkey_window_blocks_invalid_and_rolls_back_on_cancel(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
@@ -2164,7 +2183,7 @@ fn hotkey_window_blocks_invalid_and_rolls_back_on_cancel(cx: &mut TestAppContext
         calls_cb.lock().unwrap().push(cfg.clone());
         stub_hotkey_report(cfg, fail_cb.load(std::sync::atomic::Ordering::SeqCst))
     });
-    let (handle, view) = open_hotkey_window(cx, &app, apply_fn);
+    let (handle, view) = open_hotkey_window(cx, &app, apply_fn).await;
 
     // 两个槽位录成相同热键 → 保存被拦截
     cx.update_window(handle, |_, window, cx| {
@@ -2219,14 +2238,14 @@ fn hotkey_window_blocks_invalid_and_rolls_back_on_cancel(cx: &mut TestAppContext
 
 /// U5：编辑快捷键窗口在中英文下均可正常渲染。
 #[gpui_kit::test]
-fn hotkey_window_renders_in_both_languages(cx: &mut TestAppContext) {
+async fn hotkey_window_renders_in_both_languages(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
     let apply_fn: HotkeyApplyFn = Arc::new(|cfg| stub_hotkey_report(cfg, false));
-    let (handle, _view) = open_hotkey_window(cx, &app, apply_fn);
+    let (handle, _view) = open_hotkey_window(cx, &app, apply_fn).await;
 
     for locale in ["en", "zh-CN"] {
         rust_i18n::set_locale(locale);
@@ -2243,7 +2262,7 @@ fn hotkey_window_renders_in_both_languages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut TestAppContext) {
+async fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut TestAppContext) {
     use ss_core::config::Server;
 
     let _serial = serial();
@@ -2284,15 +2303,15 @@ fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut Te
         runtime.block_on(CoreController::start(dir.path().to_path_buf(), cfg, buffer));
     cx.update(gpui_kit::init);
 
-    let (handle, view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
         gpui_kit::open_window(
             crate::bridge::share_window_options(),
             cx,
-            |window, cx| cx.new(|cx| ShareWindow::new(app.clone(), model, window, cx)),
+            move |window, cx| cx.new(|cx| ShareWindow::new(app.clone(), model, window, cx)),
         )
-        .expect("open share window")
     });
+    let (handle, view) = task.await.expect("open share window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -2327,7 +2346,7 @@ fn share_window_switches_servers_copies_url_and_renders_both_locales(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn share_window_follows_selected_server_when_list_reorders(cx: &mut TestAppContext) {
+async fn share_window_follows_selected_server_when_list_reorders(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let s1 = Server {
@@ -2360,17 +2379,18 @@ fn share_window_follows_selected_server_when_list_reorders(cx: &mut TestAppConte
     let (_runtime, app) = start_controller_with(dir.path(), cfg);
     cx.update(gpui_kit::init);
 
-    let (handle, view, model) = cx.update(|cx| {
+    let (task, model) = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
         let model_for_window = model.clone();
-        let (handle, view) = gpui_kit::open_window(
+        let app_for_window = app.clone();
+        let task = gpui_kit::open_window(
             crate::bridge::share_window_options(),
             cx,
-            |window, cx| cx.new(|cx| ShareWindow::new(app.clone(), model_for_window, window, cx)),
-        )
-        .expect("open share window");
-        (handle, view, model)
+            move |window, cx| cx.new(|cx| ShareWindow::new(app_for_window, model_for_window, window, cx)),
+        );
+        (task, model)
     });
+    let (handle, view) = task.await.expect("open share window");
 
     // 点击选中下标 1 的 s2
     cx.update_window(handle, |_, window, cx| {
@@ -2426,12 +2446,12 @@ fn share_window_follows_selected_server_when_list_reorders(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn scanned_qr_result_handles_http_ss_invalid_and_none(cx: &mut TestAppContext) {
+async fn scanned_qr_result_handles_http_ss_invalid_and_none(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
 
     // 1. None → 弹未找到提示框
     cx.update_window(handle, |_, window, cx| {
@@ -2500,7 +2520,7 @@ fn scanned_qr_result_handles_http_ss_invalid_and_none(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAppContext) {
+async fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAppContext) {
     use crate::windows::update_window::UpdateWindow;
     use ss_core::update::{Release, ReleaseAsset};
 
@@ -2527,14 +2547,19 @@ fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAp
     };
 
     // A1: trigger_skip 更新 skippedUpdateVersion
-    let (h_skip, v_skip) = cx.update(|cx| {
+    // builder 要求 'static 且 move 捕获：app/release 各给窗口一份独立 clone
+    let task = cx.update(|cx| {
+        let app_for_window = app.clone();
+        let with_zip_for_window = with_zip.clone();
         gpui_kit::open_window(
             crate::bridge::update_window_options(),
             cx,
-            |window, cx| cx.new(|cx| UpdateWindow::new(app.clone(), with_zip.clone(), window, cx)),
+            move |window, cx| {
+                cx.new(|cx| UpdateWindow::new(app_for_window, with_zip_for_window, window, cx))
+            },
         )
-        .expect("open update window for skip")
     });
+    let (h_skip, v_skip) = task.await.expect("open update window for skip");
     cx.update_window(h_skip, |_, window, cx| {
         window.render_frame(cx);
         v_skip.update(cx, |win, cx| win.trigger_skip(window, cx));
@@ -2544,14 +2569,18 @@ fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAp
     assert_eq!(app.snapshot().skippedUpdateVersion, "4.5.0");
 
     // A2a: 有 .zip 附件时 trigger_update 进入 downloading
-    let (h_zip, v_zip) = cx.update(|cx| {
+    let task = cx.update(|cx| {
+        let app_for_window = app.clone();
+        let with_zip_for_window = with_zip.clone();
         gpui_kit::open_window(
             crate::bridge::update_window_options(),
             cx,
-            |window, cx| cx.new(|cx| UpdateWindow::new(app.clone(), with_zip.clone(), window, cx)),
+            move |window, cx| {
+                cx.new(|cx| UpdateWindow::new(app_for_window, with_zip_for_window, window, cx))
+            },
         )
-        .expect("open update window with zip")
     });
+    let (h_zip, v_zip) = task.await.expect("open update window with zip");
     cx.update_window(h_zip, |_, window, cx| {
         window.render_frame(cx);
         v_zip.update(cx, |win, cx| win.trigger_update(window, cx));
@@ -2560,16 +2589,18 @@ fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAp
     .unwrap();
 
     // A2b: 无 .zip 附件时 trigger_update 保持 downloading == false
-    let (h_no_zip, v_no_zip) = cx.update(|cx| {
+    let task = cx.update(|cx| {
+        let app_for_window = app.clone();
+        let without_zip_for_window = without_zip.clone();
         gpui_kit::open_window(
             crate::bridge::update_window_options(),
             cx,
-            |window, cx| {
-                cx.new(|cx| UpdateWindow::new(app.clone(), without_zip.clone(), window, cx))
+            move |window, cx| {
+                cx.new(|cx| UpdateWindow::new(app_for_window, without_zip_for_window, window, cx))
             },
         )
-        .expect("open update window without zip")
     });
+    let (h_no_zip, v_no_zip) = task.await.expect("open update window without zip");
     cx.update_window(h_no_zip, |_, window, cx| {
         window.render_frame(cx);
         v_no_zip.update(cx, |win, cx| win.trigger_update(window, cx));
@@ -2580,14 +2611,14 @@ fn update_window_skip_persists_tag_and_download_guards_zip_asset(cx: &mut TestAp
 
 /// 窗口关闭后 AppModel 自动清掉句柄，避免后续再次打开时命中失效句柄。
 #[gpui_kit::test]
-fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContext) {
+async fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
     cx.update(gpui_kit::init);
 
     // 句柄登记在哪个 AppModel 上，窗口关闭时就由它清掉；窗口本身用现成的辅助函数打开
-    let (handle, _view) = open_config_window(cx, &app);
+    let (handle, _view) = open_config_window(cx, &app).await;
     let model = cx.update(|cx| cx.new(|cx| AppModel::new(app.clone(), cx)));
     model.update(cx, |m, _| m.set_handle(WindowKind::Config, Some(handle)));
     assert!(cx.update(|cx| model.read(cx).handle(WindowKind::Config)).is_some());
@@ -2604,20 +2635,20 @@ fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
+async fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
     use crate::windows::about_window::AboutWindow;
 
     let _serial = serial();
     cx.update(gpui_kit::init);
 
-    let (handle, _view) = cx.update(|cx| {
+    let task = cx.update(|cx| {
         gpui_kit::open_window(
             crate::bridge::about_window_options(),
             cx,
-            |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
+            move |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
         )
-        .expect("open about window")
     });
+    let (handle, _view) = task.await.expect("open about window");
 
     for locale in ["en", "zh-CN"] {
         rust_i18n::set_locale(locale);
@@ -2643,7 +2674,7 @@ fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
 /// 用局部 AppModel：`bridge::init` 登记的全局 `APP_MODEL` 是进程级 OnceLock，
 /// 进程里第二个调 init 的测试会拿到前一个（已结束）App 的 entity 而炸。
 #[gpui_kit::test]
-fn quit_save_preserves_open_log_window_geometry(cx: &mut TestAppContext) {
+async fn quit_save_preserves_open_log_window_geometry(cx: &mut TestAppContext) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, app) = start_controller(dir.path());
@@ -2652,23 +2683,26 @@ fn quit_save_preserves_open_log_window_geometry(cx: &mut TestAppContext) {
     // 从未保存过几何
     assert_eq!(app.snapshot().logViewer.width, 0.0);
 
-    let bounds = cx.update(|cx| {
+    let (task, model) = cx.update(|cx| {
         let model = cx.new(|cx| AppModel::new(app.clone(), cx));
-        let (opened, _view) = gpui_kit::open_window(
+        let app_for_window = app.clone();
+        let task = gpui_kit::open_window(
             crate::bridge::log_window_options(&LogViewerConfig::default(), &[]),
             cx,
-            |window, cx| cx.new(|cx| LogWindow::new(app.clone(), window, cx)),
-        )
-        .expect("open log window");
-        let mut bounds = None;
-        opened
-            .update(cx, |_, window, _| bounds = Some(window.bounds()))
-            .expect("log window is alive");
-        // 与 open_window 包装函数相同：把句柄登记进 model，退出补存按 kind 取用
+            move |window, cx| cx.new(|cx| LogWindow::new(app_for_window, window, cx)),
+        );
+        (task, model)
+    });
+    let (opened, _view) = task.await.expect("open log window");
+    // 与 open_window 包装函数相同：把句柄登记进 model，退出补存按 kind 取用
+    cx.update(|cx| {
         model.update(cx, |m, _| m.set_handle(WindowKind::Log, Some(opened)));
         crate::bridge::save_log_window_geometry_on_quit(&model, cx);
-        bounds.expect("window bounds")
     });
+    let bounds = cx
+        .update_window(opened, |_, window, _| Some(window.bounds()))
+        .unwrap()
+        .expect("window bounds");
 
     // SaveLogViewerConfig 经控制器线程异步处理，等它生效
     wait_until(|| {
