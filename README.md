@@ -22,7 +22,7 @@
 
 ## 下载
 
-请前往 [Releases 页面](https://github.com/TCrazylion/shadowsocks-windows-rust/releases) 下载最新的 Windows x64 绿色压缩包（`ss-rust-<version>-x86_64-pc-windows-msvc.zip`），解压后运行 `ss-rust.exe` 即可。
+请前往 [Releases 页面](https://github.com/TCrazylion/ss-rust/releases) 下载最新的 Windows x64 绿色压缩包（`ss-rust-<version>-x86_64-pc-windows-msvc.zip`），解压后运行 `ss-rust.exe` 即可。
 
 ## 运行要求
 

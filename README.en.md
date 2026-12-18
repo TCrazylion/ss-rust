@@ -22,7 +22,7 @@ A Windows Shadowsocks client rewritten in Rust with [GPUI (gpui-kit)](https://gi
 
 ## Downloads
 
-Download the latest Windows x64 portable archive (`ss-rust-<version>-x86_64-pc-windows-msvc.zip`) from the [Releases page](https://github.com/TCrazylion/shadowsocks-windows-rust/releases), extract it, and run `ss-rust.exe`.
+Download the latest Windows x64 portable archive (`ss-rust-<version>-x86_64-pc-windows-msvc.zip`) from the [Releases page](https://github.com/TCrazylion/ss-rust/releases), extract it, and run `ss-rust.exe`.
 
 ## Requirements
 

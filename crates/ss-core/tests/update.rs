@@ -107,7 +107,7 @@ async fn t5_update_check_disabled_when_feed_empty() {
         ),
         (
             Err(UpdateCheckError::Disabled),
-            "https://api.github.com/repos/TCrazylion/shadowsocks-windows-rust/releases",
+            "https://api.github.com/repos/TCrazylion/ss-rust/releases",
             true,
         )
     );

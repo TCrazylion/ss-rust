@@ -13,7 +13,7 @@ use crate::pac::{generate_pac_content, read_user_rules, PAC_FILE};
 ///
 /// 留空表示功能隐藏；填 `https://api.github.com/repos/<owner>/<repo>/releases` 即启用。
 pub const RELEASE_FEED_URL: &str =
-    "https://api.github.com/repos/TCrazylion/shadowsocks-windows-rust/releases";
+    "https://api.github.com/repos/TCrazylion/ss-rust/releases";
 
 /// 发布源 JSON 的最大抓取体积（10 MiB）。
 pub const RELEASES_MAX_BYTES: u64 = 10 * 1024 * 1024;
