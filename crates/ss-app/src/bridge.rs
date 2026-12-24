@@ -1244,7 +1244,7 @@ pub fn about_window_options() -> WindowOptions {
     titled_window_options(
         t!("about.title").to_string(),
         point(px(460.), px(240.)),
-        size(px(500.), px(380.)),
+        size(px(500.), px(440.)),
         size(px(440.), px(340.)),
     )
 }

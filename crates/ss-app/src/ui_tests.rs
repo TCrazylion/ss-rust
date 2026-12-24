@@ -2634,6 +2634,11 @@ async fn closing_config_window_clears_handle_in_app_model(cx: &mut TestAppContex
     );
 }
 
+/// 窗口里所有文本组件（`Label`）的快照，按位置排序。
+fn labels(window: &gpui_kit::Window) -> Vec<gpui_kit::test::ElementSnapshot> {
+    gpui_kit::test::TestQueryExt::find_all_by_role(window, gpui_kit::Role::Label)
+}
+
 #[gpui_kit::test]
 async fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
     use crate::windows::about_window::AboutWindow;
@@ -2654,17 +2659,81 @@ async fn about_window_renders_in_both_languages(cx: &mut TestAppContext) {
         rust_i18n::set_locale(locale);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            let expected = rust_i18n::t!("about.open_repo", locale = locale).to_string();
-            assert_eq!(
-                window.find("about-open-repo").label(),
-                Some(expected.as_str()),
+            let labels = labels(window);
+            let expected = rust_i18n::t!("about.repo_label", locale = locale).to_string();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.value() == Some(expected.as_str())),
                 "about window must render in {locale}"
             );
-            assert!(window.try_find("about-close").is_some());
+
+            // 默认尺寸下每一行文字都要完整落在窗口内（曾经底部按钮行被裁掉且无法滚动）
+            let viewport = window.viewport_size();
+            let clipped: Vec<_> = labels
+                .iter()
+                .filter(|label| {
+                    label.bounds().bottom() > viewport.height
+                        || label.bounds().right() > viewport.width
+                })
+                .filter_map(|label| label.value())
+                .collect();
+            assert!(
+                clipped.is_empty(),
+                "about window clips text at its default size in {locale}: {clipped:?}"
+            );
         })
         .unwrap();
     }
     rust_i18n::set_locale("en");
+}
+
+/// 窗口被拉到最小尺寸时内容比窗口高：必须能滚动看到最后一行致谢。
+#[gpui_kit::test]
+async fn about_window_scrolls_when_shorter_than_content(cx: &mut TestAppContext) {
+    use crate::windows::about_window::AboutWindow;
+
+    let _serial = serial();
+    cx.update(gpui_kit::init);
+
+    let mut options = crate::bridge::about_window_options();
+    let min_size = options
+        .window_min_size
+        .expect("about window has a minimum size");
+    options.window_bounds = Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+        origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+        size: min_size,
+    }));
+    let task = cx.update(|cx| {
+        gpui_kit::open_window(
+            options,
+            cx,
+            move |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
+        )
+    });
+    let (handle, _view) = task.await.expect("open about window");
+
+    let last_credit = |window: &gpui_kit::Window| {
+        let expected = rust_i18n::t!("about.credit_tray").to_string();
+        labels(window)
+            .into_iter()
+            .find(|label| label.value() == Some(expected.as_str()))
+            .expect("the last credit line is rendered")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            last_credit(window).bounds().bottom() > window.viewport_size().height,
+            "the minimum size must be shorter than the content for this test to mean anything"
+        );
+        window.scroll(
+            "about-content",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-2000.))),
+            cx,
+        );
+        assert!(last_credit(window).bounds().bottom() <= window.viewport_size().height);
+    })
+    .unwrap();
 }
 
 /// 托盘「退出」不经过关窗回调：退出前的几何补存（`Event::QuitReady` →

@@ -238,5 +238,3 @@ about.credit_ss_windows: "• shadowsocks-windows — C# reference client, tray 
 about.credit_ss_rust: "• shadowsocks-rust — Shadowsocks protocol & local proxy engine"
 about.credit_gpui: "• gpui-kit — Desktop GUI framework"
 about.credit_tray: "• tray-icon / muda — System tray & context menus"
-about.open_repo: Open GitHub Repository
-about.close: Close

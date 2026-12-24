@@ -238,5 +238,3 @@ about.credit_ss_windows: "• shadowsocks-windows — C# 参考实现、托盘�
 about.credit_ss_rust: "• shadowsocks-rust — Shadowsocks 协议与本地代理引擎"
 about.credit_gpui: "• gpui-kit — 桌面图形界面框架"
 about.credit_tray: "• tray-icon / muda — 系统托盘与右键菜单"
-about.open_repo: 访问 GitHub 仓库
-about.close: 关闭
