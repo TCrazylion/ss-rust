@@ -29,6 +29,7 @@ winreg.workspace = true
 
 thiserror.workspace = true
 anyhow.workspace = true
+flate2 = "1"
 
 single-instance = "0.3"
 md-5.workspace = true

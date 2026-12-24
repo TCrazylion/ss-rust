@@ -226,6 +226,7 @@ update.downloading: Downloading...
 update.action_skip: Skip This Version
 update.action_later: Later
 update.up_to_date: You are already using the latest version.
+update.auto_install_failed: "Automatic update failed: %{error}. The downloaded archive is selected in Explorer; extract it manually to finish the update."
 
 # ---- 关于窗口 ----
 about.title: About Shadowsocks Rust

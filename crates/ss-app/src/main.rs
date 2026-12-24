@@ -54,6 +54,10 @@ fn main() {
     let cfg = ss_core::config::GuiConfig::load(&dir);
     let language = i18n::init(&cfg.language);
     let cli_args = cli::parse_args(std::env::args().skip(1));
+    // 接力重启：等旧实例退出再往下走，避免撞上单实例。
+    if let Some(pid) = cli_args.after_pid {
+        ss_core::update::wait_for_process_exit(pid, ss_core::update::RELAUNCH_WAIT);
+    }
     let pipe_name = ss_core::ipc::pipe_name(&exe);
 
     // 单实例：守卫必须存活到进程结束——它一被 drop 互斥就随之释放
@@ -83,6 +87,9 @@ fn main() {
             None
         }
     };
+
+    // 本进程已是唯一实例：清掉上一次自动更新留下的 `<exe>.old`（不存在或仍被占用都静默跳过）。
+    ss_core::update::remove_stale_backup(&exe);
 
     let log_buffer = ss_core::logging::init(&dir, cfg.isVerboseLogging);
     tracing::info!("{} starting in {}", ss_core::APP_VERSION, dir.display());

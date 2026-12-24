@@ -688,7 +688,33 @@ fn handle_update_download_finished(
             if let Some(handle) = model.read(cx).handle(WindowKind::Update) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            reveal_in_explorer(&path);
+            // 取自己的路径，替换程序，启动新版；三步任一失败都退回手动方式。
+            let applied = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+                ss_core::update::stage_update(&path, &exe)
+                    .map_err(|e| e.to_string())
+                    .and_then(|staged| {
+                        ss_core::update::activate_update(&exe, &staged).map_err(|e| e.to_string())
+                    })
+                    .and_then(|()| {
+                        ss_core::update::launch_replacement(&exe, std::process::id())
+                            .map_err(|e| e.to_string())
+                    })
+            });
+            match applied {
+                Ok(_) => {
+                    // 与托盘「退出」菜单同一发法：走控制器的完整清理流程后退出，
+                    // 新实例带着 --after-pid 等本进程退出后接管。
+                    let app = model.read(cx).app.clone();
+                    app.send(Command::Quit);
+                }
+                Err(err) => {
+                    if let Some(view) = model.read(cx).update_view.clone() {
+                        view.update(cx, |win, cx| win.set_downloading(false, cx));
+                    }
+                    show_error(cx, t!("update.auto_install_failed", error = err).to_string());
+                    reveal_in_explorer(&path);
+                }
+            }
         }
         Err(err) => {
             if let Some(view) = model.read(cx).update_view.clone() {

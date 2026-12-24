@@ -5,15 +5,19 @@
 pub struct CliArgs {
     /// 通过 `--open-url <url>` 或 `--open-url=<url>` 传入的待导入 URL。
     pub open_url: Option<String>,
+    /// 通过 `--after-pid <pid>` 或 `--after-pid=<pid>` 传入的接力 pid
+    /// （自动更新重启时旧实例的进程号，新实例等它退出再往下走）。
+    pub after_pid: Option<u32>,
 }
 
 /// 解析命令行参数（`args` 不包含 `argv[0]`）。
 ///
 /// 规则：
-/// - 只识别 `--open-url <url>` 与 `--open-url=<url>`；
-/// - 缺失值或 trim 后为空的值视作无效并忽略；
+/// - 只识别 `--open-url <url>` 与 `--open-url=<url>`、`--after-pid <pid>` 与
+///   `--after-pid=<pid>`；
+/// - 缺失值或 trim 后为空的值视作无效并忽略（`--after-pid` 还要求能解析成 `u32`）；
 /// - 未知选项与多余位置参数静默忽略；
-/// - 多次出现 `--open-url` 时保留第一个有效非空值。
+/// - 多次出现同一选项时保留第一个有效值。
 pub fn parse_args<I, S>(args: I) -> CliArgs
 where
     I: IntoIterator<Item = S>,
@@ -35,6 +39,20 @@ where
             let trimmed = val.trim();
             if out.open_url.is_none() && !trimmed.is_empty() {
                 out.open_url = Some(trimmed.to_string());
+            }
+        } else if s == "--after-pid" {
+            if let Some(next) = iter.next() {
+                if out.after_pid.is_none() {
+                    if let Ok(pid) = next.as_ref().trim().parse::<u32>() {
+                        out.after_pid = Some(pid);
+                    }
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--after-pid=") {
+            if out.after_pid.is_none() {
+                if let Ok(pid) = val.trim().parse::<u32>() {
+                    out.after_pid = Some(pid);
+                }
             }
         }
     }
@@ -85,5 +103,15 @@ mod tests {
             "--open-url=ss://second",
         ]);
         assert_eq!(parsed.open_url.as_deref(), Some("ss://first"));
+    }
+
+    #[test]
+    fn parses_after_pid_and_ignores_bad_values() {
+        // 分离写法：`--after-pid <pid>`
+        assert_eq!(parse_args(["--after-pid", "1234"]).after_pid, Some(1234));
+        // 数值解析不成 u32 就当 None
+        assert_eq!(parse_args(["--after-pid=abc"]).after_pid, None);
+        // 没传该参数时默认 None
+        assert_eq!(parse_args(["--open-url", "ss://x"]).after_pid, None);
     }
 }

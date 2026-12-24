@@ -226,6 +226,7 @@ update.downloading: 下载中...
 update.action_skip: 跳过此版本
 update.action_later: 暂不
 update.up_to_date: 当前已是最新版本。
+update.auto_install_failed: "自动更新失败：%{error}。已在资源管理器中定位到下载的压缩包，可手动解压覆盖完成更新。"
 
 # ---- 关于窗口 ----
 about.title: 关于 Shadowsocks Rust

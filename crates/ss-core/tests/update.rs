@@ -215,3 +215,276 @@ fn t7_migrate_pac_on_version_change_cases() {
         (true, true, true, true, true)
     );
 }
+
+// ===== 自动更新安装（解包 / 暂存 / 替换 / 清理 / 等旧进程退出 / 启动新版）=====
+// 只碰测试自建临时目录；需要「可运行的 exe」时一律复制系统 ping.exe，绝不碰真实安装。
+
+use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::process::CommandExt as _;
+use std::time::Duration;
+
+use ss_core::update::{
+    activate_update, backup_path, launch_replacement, read_zip_entry, remove_stale_backup,
+    stage_update, wait_for_process_exit, RELAUNCH_WAIT,
+};
+
+const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+const EXE_NAME: &str = "ss-rust.exe";
+
+/// 手工拼 zip：本地头 + deflate 数据 + 中央目录 + EOCD，与发布包同构（无扩展字段、无注释）。
+fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, payload) in entries {
+        let name_bytes = name.as_bytes();
+        let mut crc = flate2::Crc::new();
+        crc.update(payload);
+        let crc32 = crc.sum();
+        let mut compressed = Vec::new();
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(&mut compressed, flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap();
+
+        let local_offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // 本地头签名
+        out.extend_from_slice(&20u16.to_le_bytes()); // 需要的版本
+        out.extend_from_slice(&0u16.to_le_bytes()); // 通用标志
+        out.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        out.extend_from_slice(&0u16.to_le_bytes()); // 修改时间
+        out.extend_from_slice(&0u16.to_le_bytes()); // 修改日期
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // 扩展字段长度
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // 中央目录签名
+        central.extend_from_slice(&20u16.to_le_bytes()); // 创建方版本
+        central.extend_from_slice(&20u16.to_le_bytes()); // 需要的版本
+        central.extend_from_slice(&0u16.to_le_bytes()); // 通用标志
+        central.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        central.extend_from_slice(&0u16.to_le_bytes()); // 时间
+        central.extend_from_slice(&0u16.to_le_bytes()); // 日期
+        central.extend_from_slice(&crc32.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // 扩展字段长度
+        central.extend_from_slice(&0u16.to_le_bytes()); // 注释长度
+        central.extend_from_slice(&0u16.to_le_bytes()); // 起始盘号
+        central.extend_from_slice(&0u16.to_le_bytes()); // 内部属性
+        central.extend_from_slice(&0u32.to_le_bytes()); // 外部属性
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // EOCD 签名
+    out.extend_from_slice(&0u16.to_le_bytes()); // 本盘号
+    out.extend_from_slice(&0u16.to_le_bytes()); // 中央目录所在盘
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // 注释长度
+    out
+}
+
+/// 带标记的临时根目录（`<temp>/ss-rust-autoupdate-test-<测试名>-<纳秒>`），Drop 时按精确路径删自己。
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ss-rust-autoupdate-test-{tag}-{nanos}"));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn app(&self) -> std::path::PathBuf {
+        self.0.join("app")
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 子进程收尾守卫：panic 时也 kill + wait，绝不按映像名杀进程。
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn system_ping_exe() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
+        .join("System32")
+        .join("ping.exe")
+}
+
+/// 以 `-n 30 127.0.0.1`（约 29 秒）运行 `exe` 的副本，带 CREATE_NO_WINDOW。
+fn spawn_ping_child(exe: &std::path::Path) -> std::process::Child {
+    std::process::Command::new(exe)
+        .args(["-n", "30", "127.0.0.1"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap()
+}
+
+fn staged_path(exe: &std::path::Path) -> std::path::PathBuf {
+    let mut name = exe.as_os_str().to_os_string();
+    name.push(".new");
+    std::path::PathBuf::from(name)
+}
+
+#[test]
+fn t8_read_zip_entry_rejects_bad_archives() {
+    let zip = build_zip(&[(EXE_NAME, b"new image")]);
+    assert_eq!(read_zip_entry(&zip, EXE_NAME).unwrap(), b"new image".to_vec()); // Z1
+
+    // Z3：单条目 zip 里压缩数据最后一个字节 = 总长 - EOCD(22) - 中央目录(46+名长) - 1
+    let mut corrupt = zip.clone();
+    let last_data_byte = corrupt.len() - 22 - (46 + EXE_NAME.len()) - 1;
+    corrupt[last_data_byte] ^= 0xFF;
+    assert!(read_zip_entry(&corrupt, EXE_NAME).is_err()); // Z3
+
+    let license_only = build_zip(&[("LICENSE", b"fixture license\n")]);
+    assert!(read_zip_entry(&license_only, EXE_NAME).is_err()); // Z4
+
+    let mut truncated = zip;
+    truncated.truncate(truncated.len() / 2);
+    assert!(read_zip_entry(&truncated, EXE_NAME).is_err()); // Z6
+}
+
+#[test]
+fn t9_read_zip_entry_reads_release_fixture() {
+    let bytes = include_bytes!("fixtures/release.zip");
+    assert_eq!(
+        read_zip_entry(bytes, EXE_NAME).unwrap(),
+        b"fixture-exe-bytes".to_vec()
+    ); // Z5
+}
+
+#[test]
+fn t10_stage_then_activate_swaps_image() {
+    let dir = TestDir::new("s2");
+    let app = dir.app();
+    std::fs::create_dir_all(&app).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::write(&exe, b"old image").unwrap();
+    let zip = app.join("update.zip");
+    std::fs::write(&zip, build_zip(&[(EXE_NAME, b"new image")])).unwrap();
+
+    let staged = stage_update(&zip, &exe).unwrap();
+    activate_update(&exe, &staged).unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new image".to_vec()); // S2
+}
+
+#[test]
+fn t11_activate_failure_restores_old_image() {
+    let dir = TestDir::new("s4");
+    let app = dir.app();
+    std::fs::create_dir_all(&app).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::write(&exe, b"old image").unwrap();
+    let zip = app.join("update.zip");
+    std::fs::write(&zip, build_zip(&[(EXE_NAME, b"new image")])).unwrap();
+    let staged = stage_update(&zip, &exe).unwrap();
+
+    // 独占打开 .new（share_mode(0)）让第二步 rename 失败
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&staged).unwrap();
+    let activated = activate_update(&exe, &staged);
+    let old_intact = std::fs::read(&exe).unwrap() == b"old image".to_vec();
+    let backup_gone = !backup_path(&exe).exists();
+    assert_eq!((activated.is_err(), old_intact, backup_gone), (true, true, true)); // S4
+    drop(lock);
+}
+
+#[test]
+fn t12_activate_with_running_process_then_remove_backup() {
+    let dir = TestDir::new("s3-s5");
+    let app = dir.app();
+    std::fs::create_dir_all(&app).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::copy(system_ping_exe(), &exe).unwrap();
+    let mut child = ChildGuard(spawn_ping_child(&exe));
+    let staged = staged_path(&exe);
+    std::fs::write(&staged, b"new image").unwrap();
+
+    assert!(child.0.try_wait().unwrap().is_none()); // S3：先确认子进程仍在运行
+    assert!(activate_update(&exe, &staged).is_ok()); // S3：运行中的 exe 也能完成换名
+
+    let _ = child.0.kill();
+    child.0.wait().unwrap();
+    remove_stale_backup(&exe);
+    assert!(!backup_path(&exe).exists()); // S5
+}
+
+#[test]
+fn t13_update_touches_only_its_own_files() {
+    let dir = TestDir::new("s6");
+    let app = dir.app();
+    std::fs::create_dir_all(app.join("ss_win_temp")).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::write(&exe, b"old image").unwrap();
+    let zip = app.join("update.zip");
+    std::fs::write(&zip, build_zip(&[(EXE_NAME, b"new image")])).unwrap();
+    let sentinels: [(&str, &[u8]); 4] = [
+        ("gui-config.json", b"config-sentinel"),
+        ("pac.txt", b"pac-sentinel"),
+        ("user-rule.txt", b"user-rule-sentinel"),
+        ("ss_win_temp/shadowsocks.log", b"log-sentinel"),
+    ];
+    for (rel, content) in &sentinels {
+        std::fs::write(app.join(rel), content).unwrap();
+    }
+
+    let staged = stage_update(&zip, &exe).unwrap();
+    activate_update(&exe, &staged).unwrap();
+    remove_stale_backup(&exe);
+
+    let all_intact = sentinels
+        .iter()
+        .all(|(rel, content)| &std::fs::read(app.join(rel)).unwrap()[..] == *content);
+    assert!(all_intact); // S6：同目录用户文件一个都没动
+}
+
+#[test]
+fn t14_wait_for_process_exit_cases() {
+    assert!(wait_for_process_exit(4_000_000, RELAUNCH_WAIT)); // W1：不存在的 pid 视为已退出
+
+    let dir = TestDir::new("w3");
+    let app = dir.app();
+    std::fs::create_dir_all(&app).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::copy(system_ping_exe(), &exe).unwrap();
+    let child = ChildGuard(spawn_ping_child(&exe));
+    assert!(!wait_for_process_exit(child.0.id(), Duration::from_millis(200))); // W3：运行中则超时
+}
+
+#[test]
+fn t15_launch_replacement_exits_on_its_own() {
+    let dir = TestDir::new("l1");
+    let app = dir.app();
+    std::fs::create_dir_all(&app).unwrap();
+    let exe = app.join(EXE_NAME);
+    std::fs::copy(system_ping_exe(), &exe).unwrap();
+
+    let pid = launch_replacement(&exe, std::process::id()).unwrap();
+    assert!(wait_for_process_exit(pid, Duration::from_secs(10))); // L1：副本不认识 --after-pid，自行退出
+}

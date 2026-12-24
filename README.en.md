@@ -131,7 +131,7 @@ Open **Edit Hotkeys...** from the tray menu to bind global shortcuts for togglin
 The **Help** tray submenu groups diagnostic and maintenance items:
 
 - **Show Logs... / Verbose Logging / Show Plugin Output**: Inspect logs and adjust verbosity
-- **Updates...**: Manually **Check for Updates**, toggle **Check for Updates at Startup**, or opt into **Check Pre-release Version**; when a release is found, clicking **Update** downloads the `.zip` asset into `ss_win_temp/` and reveals it in Explorer
+- **Updates...**: Manually **Check for Updates**, toggle **Check for Updates at Startup**, or opt into **Check Pre-release Version**; when a release is found, clicking **Update** downloads the `.zip` asset, replaces the program and restarts into the new version; if that fails, the archive is kept and revealed in Explorer so the update can be finished by hand
 - **About...**: Displays version, license, credits, and a link to the GitHub repository
 
 ## Development & Building

@@ -1,4 +1,5 @@
 //! 更新检查、附件下载与升级时的 PAC 版本迁移（对应 C# `Controller/Service/UpdateChecker.cs`）。
+//! 末尾另含自动更新安装的纯逻辑：解包、暂存、替换、清理旧备份、等旧进程退出、启动新实例。
 //!
 //! 仓库坐标 [`RELEASE_FEED_URL`] 指向 GitHub Releases API；若留空则隐藏更新检查功能。
 
@@ -286,4 +287,232 @@ pub fn migrate_pac_on_version_change(
             PacMigration::KeptCustom
         }
     }
+}
+
+// ===== 自动更新安装 =====
+//
+// 与上面的「检查更新」互不依赖的纯逻辑：从发布包解出程序、暂存到 `<exe>.new`、
+// 用 `<exe>.old` 备份换名顶替、清理旧备份、等旧进程退出、启动新实例。
+// 发布包字节来自网络，因此 [`read_zip_entry`] 对任意输入只返回 `Ok` / `Err`，不 panic。
+
+const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+const CENTRAL_SIG: u32 = 0x0201_4b50;
+const LOCAL_SIG: u32 = 0x0403_4b50;
+const DEFLATE_METHOD: u16 = 8;
+
+/// 从发布包字节里取出名为 `name` 的条目；只认 deflate（压缩方法 8）。
+pub fn read_zip_entry(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
+    // 1. EOCD（End Of Central Directory）：固定 22 字节 + 尾部注释最长 65_535 字节，
+    //    所以从 `len - 22` 起向文件头方向回看，最多 65_557 字节。
+    if zip.len() < 22 {
+        anyhow::bail!("zip too short for end-of-central-directory: {} bytes", zip.len());
+    }
+    let lowest = zip.len().saturating_sub(65_557);
+    let mut eocd = None;
+    let mut pos = zip.len() - 22;
+    loop {
+        if zip.get(pos..pos + 4) == Some(&EOCD_SIG) {
+            eocd = Some(pos);
+            break;
+        }
+        if pos == lowest {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd else {
+        anyhow::bail!("end-of-central-directory signature not found");
+    };
+
+    // 2. 条目总数（偏移 10）与中央目录起始偏移（偏移 16）；0xFFFF* 占位即 zip64，不认。
+    let total_entries = read_u16_le(zip, eocd + 10)?;
+    let cd_offset = read_u32_le(zip, eocd + 16)?;
+    if total_entries == 0xFFFF || cd_offset == 0xFFFF_FFFF {
+        anyhow::bail!("zip64 archives are not supported");
+    }
+
+    // 3. 逐条读中央目录（每条固定 46 字节头 + 文件名 + 扩展字段 + 注释）。
+    let mut cursor = cd_offset as usize;
+    for _ in 0..total_entries {
+        if read_u32_le(zip, cursor)? != CENTRAL_SIG {
+            anyhow::bail!("bad central-directory signature at offset {cursor}");
+        }
+        let flags = read_u16_le(zip, cursor + 8)?;
+        if flags & 0x0001 != 0 {
+            anyhow::bail!("encrypted entries are not supported");
+        }
+        let method = read_u16_le(zip, cursor + 10)?;
+        if method != DEFLATE_METHOD {
+            anyhow::bail!("unsupported compression method {method} (only deflate/{DEFLATE_METHOD})");
+        }
+        let crc32 = read_u32_le(zip, cursor + 16)?;
+        let compressed_size = read_u32_le(zip, cursor + 20)?;
+        let uncompressed_size = read_u32_le(zip, cursor + 24)?;
+        if crc32 == 0xFFFF_FFFF || compressed_size == 0xFFFF_FFFF || uncompressed_size == 0xFFFF_FFFF
+        {
+            anyhow::bail!("zip64 sizes are not supported");
+        }
+        let name_len = read_u16_le(zip, cursor + 28)? as usize;
+        let extra_len = read_u16_le(zip, cursor + 30)? as usize;
+        let comment_len = read_u16_le(zip, cursor + 32)? as usize;
+        let local_offset = read_u32_le(zip, cursor + 42)? as usize;
+        let name_end = cursor
+            .checked_add(46 + name_len)
+            .ok_or_else(|| anyhow::anyhow!("central-directory entry overflows"))?;
+        let name_bytes = zip
+            .get(cursor + 46..name_end)
+            .ok_or_else(|| anyhow::anyhow!("central-directory name out of bounds"))?;
+        let entry_name = std::str::from_utf8(name_bytes)
+            .map_err(|_| anyhow::anyhow!("central-directory name is not UTF-8"))?;
+        if entry_name == name {
+            return inflate_entry(zip, local_offset, crc32, compressed_size, uncompressed_size);
+        }
+        cursor = name_end + extra_len + comment_len;
+    }
+    anyhow::bail!("entry {name:?} not found in the archive")
+}
+
+/// 按中央目录的记录解压单个条目：读本地头定位数据，inflate 后核对长度与 CRC32。
+fn inflate_entry(
+    zip: &[u8],
+    local_offset: usize,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+) -> anyhow::Result<Vec<u8>> {
+    // 4. 本地头固定 30 字节：签名 + 文件名长度（偏移 26）+ 扩展字段长度（偏移 28）；
+    //    数据起点 = 本地头偏移 + 30 + 名长 + 扩展长，长度取中央目录的压缩后长度。
+    if read_u32_le(zip, local_offset)? != LOCAL_SIG {
+        anyhow::bail!("bad local-header signature at offset {local_offset}");
+    }
+    let name_len = read_u16_le(zip, local_offset + 26)? as usize;
+    let extra_len = read_u16_le(zip, local_offset + 28)? as usize;
+    let data_start = local_offset
+        .checked_add(30 + name_len + extra_len)
+        .ok_or_else(|| anyhow::anyhow!("local-header data offset overflows"))?;
+    let data_end = data_start
+        .checked_add(compressed_size as usize)
+        .ok_or_else(|| anyhow::anyhow!("compressed size overflows"))?;
+    let compressed = zip
+        .get(data_start..data_end)
+        .ok_or_else(|| anyhow::anyhow!("compressed data out of bounds"))?;
+
+    // 5. inflate 并核对解压后长度与 CRC32。
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(compressed)
+        .take(uncompressed_size as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| anyhow::anyhow!("deflate decompression failed: {e}"))?;
+    if out.len() != uncompressed_size as usize {
+        anyhow::bail!(
+            "decompressed length {} != expected {uncompressed_size}",
+            out.len()
+        );
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(&out);
+    if crc.sum() != crc32 {
+        anyhow::bail!("crc32 mismatch: got {:08x}, expected {crc32:08x}", crc.sum());
+    }
+    Ok(out)
+}
+
+/// 小端读 `u16`；越界（zip 被截断）返回 `Err`。
+fn read_u16_le(buf: &[u8], offset: usize) -> anyhow::Result<u16> {
+    match buf
+        .get(offset..offset + 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+    {
+        Some(b) => Ok(u16::from_le_bytes(b)),
+        None => anyhow::bail!("zip truncated at offset {offset}"),
+    }
+}
+
+/// 小端读 `u32`；越界（zip 被截断）返回 `Err`。
+fn read_u32_le(buf: &[u8], offset: usize) -> anyhow::Result<u32> {
+    match buf
+        .get(offset..offset + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+    {
+        Some(b) => Ok(u32::from_le_bytes(b)),
+        None => anyhow::bail!("zip truncated at offset {offset}"),
+    }
+}
+
+/// 新实例等旧实例退出的上限。
+pub const RELAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 等 `pid` 对应的进程退出。进程已退出、不存在或打不开句柄都返回 true
+/// （当作已退出，交给后面的单实例检查兜底）；等超时返回 false。
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    // WaitForSingleObject 的毫秒参数是 u32（INFINITE = u32::MAX），留 1 毫秒余量不上探。
+    let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+    // SAFETY：三个调用都只围绕这一只句柄，无并发借用；失败路径返回空句柄已先行处理。
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return true;
+    }
+    let exited = unsafe { WaitForSingleObject(handle, millis) } == WAIT_OBJECT_0;
+    unsafe { CloseHandle(handle) };
+    exited
+}
+
+/// 备份文件路径：在 `exe` 路径后面接 `.old`（`ss-rust.exe` → `ss-rust.exe.old`）。
+pub fn backup_path(exe: &Path) -> PathBuf {
+    let mut name = exe.as_os_str().to_os_string();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+/// 从 `zip_path` 取出与 `exe` 同名的条目，写到 `exe` 旁边的 `<exe>.new`，返回这个路径。
+pub fn stage_update(zip_path: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
+    let zip_bytes = std::fs::read(zip_path)?;
+    let exe_name = exe
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("exe path has no file name: {exe:?}"))?;
+    let image = read_zip_entry(&zip_bytes, exe_name.to_string_lossy().as_ref())?;
+    let mut staged_name = exe_name.to_os_string();
+    staged_name.push(".new");
+    let staged = exe.with_file_name(staged_name);
+    std::fs::write(&staged, &image)?;
+    Ok(staged)
+}
+
+/// 运行中的 `exe` 改名为 `<exe>.old`，`staged` 顶上 `exe` 的原名。
+/// 第二步失败就把备份改回原名，再返回错误。
+pub fn activate_update(exe: &Path, staged: &Path) -> std::io::Result<()> {
+    let backup = backup_path(exe);
+    // 上次升级若残留了备份，这里顺手清掉；不存在或被占用都不影响本次流程。
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(exe, &backup)?;
+    if let Err(err) = std::fs::rename(staged, exe) {
+        // 新版顶不上去时把备份改回原名：exe 路径上必须始终留有可启动的程序。
+        let _ = std::fs::rename(&backup, exe);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 删除 `<exe>.old`。文件不存在或仍被占用都静默返回。
+pub fn remove_stale_backup(exe: &Path) {
+    let _ = std::fs::remove_file(backup_path(exe));
+}
+
+/// 以 `exe --after-pid <wait_pid>` 启动新实例，工作目录 = working_dir()，
+/// 带 CREATE_NO_WINDOW；返回新进程 pid。
+pub fn launch_replacement(exe: &Path, wait_pid: u32) -> std::io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+    let child = std::process::Command::new(exe)
+        .arg("--after-pid")
+        .arg(wait_pid.to_string())
+        .current_dir(crate::working_dir())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(child.id())
 }
